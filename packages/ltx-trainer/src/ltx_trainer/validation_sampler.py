@@ -4,7 +4,9 @@ using the new ltx-core components (VideoLatentTools, AudioLatentTools, LatentSta
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Callable, Literal
+
+import gc
 
 import torch
 from einops import rearrange
@@ -85,6 +87,9 @@ class GenerationConfig:
     guidance_scale: float = 4.0  # CFG guidance scale
     seed: int = 42  # Random seed for reproducibility
     condition_image: Tensor | None = None  # Optional first frame image for image-to-video
+    condition_image_latent: Tensor | None = None  # Optional pre-encoded first frame latent
+    last_frame_image: Tensor | None = None  # Optional last frame image for keyframe interpolation
+    last_frame_image_latent: Tensor | None = None  # Optional pre-encoded last frame latent
     reference_video: Tensor | None = None  # For IC-LoRA: [F, C, H, W] in [0, 1]
     reference_downscale_factor: int = 1  # For IC-LoRA: downscale factor (1 = same resolution, 2 = half resolution)
     generate_audio: bool = True  # Whether to generate audio alongside video
@@ -123,24 +128,26 @@ class ValidationSampler:
     def __init__(
         self,
         transformer: "LTXModel",
-        vae_decoder: "VideoDecoder",
+        vae_decoder: "VideoDecoder | None",
         vae_encoder: "VideoEncoder | None",
         text_encoder: "GemmaTextEncoder | None" = None,
         audio_decoder: "AudioDecoder | None" = None,
         vocoder: "Vocoder | None" = None,
         sampling_context: SamplingContext | None = None,
         embeddings_processor: "EmbeddingsProcessor | None" = None,
+        vae_decoder_loader: Callable[[], "VideoDecoder"] | None = None,
     ):
         """Initialize the validation sampler.
         Args:
             transformer: LTX-2 transformer model
-            vae_decoder: Video VAE decoder
+            vae_decoder: Video VAE decoder, or None when loaded lazily later
             vae_encoder: Video VAE encoder (for image/video conditioning), can be None if not needed
             text_encoder: Gemma text encoder (optional if cached_embeddings in config)
             audio_decoder: Optional audio VAE decoder (for audio generation)
             vocoder: Optional vocoder (for audio generation)
             sampling_context: Optional SamplingContext for progress display during denoising
             embeddings_processor: Optional embeddings processor (required if text_encoder provided)
+            vae_decoder_loader: Optional callable that loads the video decoder on demand
         """
         self._transformer = transformer
         self._vae_decoder = vae_decoder
@@ -150,6 +157,7 @@ class ValidationSampler:
         self._audio_decoder = audio_decoder
         self._vocoder = vocoder
         self._sampling_context = sampling_context
+        self._vae_decoder_loader = vae_decoder_loader
 
         # Patchifiers
         self._video_patchifier = VideoLatentPatchifier(patch_size=1)
@@ -197,10 +205,24 @@ class ValidationSampler:
             audio_tools.create_initial_state(device=device, dtype=torch.bfloat16) if audio_tools else None
         )
 
-        # Apply image conditioning if provided
-        if config.condition_image is not None:
+        # Apply first-frame conditioning if provided
+        if config.condition_image_latent is not None:
+            video_clean_state = self._apply_encoded_frame_conditioning(
+                video_clean_state, config.condition_image_latent, at_end=False
+            )
+        elif config.condition_image is not None:
             video_clean_state = self._apply_image_conditioning(
                 video_clean_state, config.condition_image, config, device
+            )
+
+        # Apply last-frame conditioning if provided
+        if config.last_frame_image_latent is not None:
+            video_clean_state = self._apply_encoded_frame_conditioning(
+                video_clean_state, config.last_frame_image_latent, at_end=True
+            )
+        elif config.last_frame_image is not None:
+            video_clean_state = self._apply_last_frame_conditioning(
+                video_clean_state, config.last_frame_image, config, device
             )
 
         # Add noise
@@ -269,9 +291,23 @@ class ValidationSampler:
         target_clean_state = video_tools.create_initial_state(device=device, dtype=torch.bfloat16)
 
         # Apply first-frame image conditioning to target if provided
-        if config.condition_image is not None:
+        if config.condition_image_latent is not None:
+            target_clean_state = self._apply_encoded_frame_conditioning(
+                target_clean_state, config.condition_image_latent, at_end=False
+            )
+        elif config.condition_image is not None:
             target_clean_state = self._apply_image_conditioning(
                 target_clean_state, config.condition_image, config, device
+            )
+
+        # Apply last-frame image conditioning to target if provided
+        if config.last_frame_image_latent is not None:
+            target_clean_state = self._apply_encoded_frame_conditioning(
+                target_clean_state, config.last_frame_image_latent, at_end=True
+            )
+        elif config.last_frame_image is not None:
+            target_clean_state = self._apply_last_frame_conditioning(
+                target_clean_state, config.last_frame_image, config, device
             )
 
         # Create combined state (reference + target)
@@ -355,28 +391,23 @@ class ValidationSampler:
             target_shape=AudioLatentShape.from_duration(batch=1, duration=config.num_frames / config.frame_rate),
         )
 
-    def _apply_image_conditioning(
-        self, video_state: LatentState, image: Tensor, config: GenerationConfig, device: torch.device
+    def _apply_encoded_frame_conditioning(
+        self, video_state: LatentState, encoded_image: Tensor, *, at_end: bool
     ) -> LatentState:
-        """Apply first-frame image conditioning to the video state."""
-        # Encode the image
-        encoded_image = self._encode_conditioning_image(image, config.height, config.width, device)
-
-        # Patchify the encoded image (single frame)
-        patchified_image = self._video_patchifier.patchify(encoded_image)  # [1, 1, C] -> [1, num_patches, C]
+        """Apply an already-encoded single-frame latent to the start or end of the video state."""
+        patchified_image = self._video_patchifier.patchify(encoded_image)
         num_image_tokens = patchified_image.shape[1]
 
-        # Update the first frame tokens in the latent
         new_latent = video_state.latent.clone()
-        new_latent[:, :num_image_tokens] = patchified_image.to(new_latent.dtype)
-
-        # Update clean_latent as well (conditioning image is clean)
         new_clean_latent = video_state.clean_latent.clone()
-        new_clean_latent[:, :num_image_tokens] = patchified_image.to(new_clean_latent.dtype)
-
-        # Set denoise_mask to 0 for conditioned tokens (don't denoise them)
         new_denoise_mask = video_state.denoise_mask.clone()
-        new_denoise_mask[:, :num_image_tokens] = 0.0
+
+        frame_slice = slice(-num_image_tokens, None) if at_end else slice(0, num_image_tokens)
+        patchified_image = patchified_image.to(device=new_latent.device, dtype=new_latent.dtype)
+
+        new_latent[:, frame_slice] = patchified_image
+        new_clean_latent[:, frame_slice] = patchified_image
+        new_denoise_mask[:, frame_slice] = 0.0
 
         return LatentState(
             latent=new_latent,
@@ -384,6 +415,20 @@ class ValidationSampler:
             positions=video_state.positions,
             clean_latent=new_clean_latent,
         )
+
+    def _apply_image_conditioning(
+        self, video_state: LatentState, image: Tensor, config: GenerationConfig, device: torch.device
+    ) -> LatentState:
+        """Apply first-frame image conditioning to the video state."""
+        encoded_image = self._encode_conditioning_image(image, config.height, config.width, device)
+        return self._apply_encoded_frame_conditioning(video_state, encoded_image, at_end=False)
+
+    def _apply_last_frame_conditioning(
+        self, video_state: LatentState, image: Tensor, config: GenerationConfig, device: torch.device
+    ) -> LatentState:
+        """Apply last-frame image conditioning to the video state."""
+        encoded_image = self._encode_conditioning_image(image, config.height, config.width, device)
+        return self._apply_encoded_frame_conditioning(video_state, encoded_image, at_end=True)
 
     @staticmethod
     def _preprocess_reference_video(config: GenerationConfig) -> Tensor:
@@ -614,6 +659,39 @@ class ValidationSampler:
         # Batch size is 1 for validation
         return BatchedPerturbationConfig(perturbations=[perturbation_config])
 
+    def _release_generation_models(self, device: torch.device) -> None:
+        """Release large generation-only modules before lazy-loading the decoder."""
+        if self._transformer is not None:
+            self._transformer.to("cpu")
+            self._transformer = None
+
+        if self._text_encoder is not None:
+            # 8-bit bitsandbytes models are pinned to fixed devices and raise ValueError
+            # if .to() is called — skip offloading for quantized models.
+            if hasattr(self._text_encoder, "model"):
+                gemma_model = self._text_encoder.model
+                if not getattr(gemma_model, "is_quantized", False):
+                    gemma_model.to("cpu")
+            elif hasattr(self._text_encoder, "to"):
+                self._text_encoder.to("cpu")
+            self._text_encoder = None
+
+        if self._embeddings_processor is not None and hasattr(self._embeddings_processor, "to"):
+            self._embeddings_processor.to("cpu")
+            self._embeddings_processor = None
+
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _ensure_vae_decoder(self, device: torch.device):
+        """Load the video decoder on demand if it was deferred during initialization."""
+        if self._vae_decoder is None:
+            if self._vae_decoder_loader is None:
+                raise ValueError("Video decoding requires vae_decoder or vae_decoder_loader")
+            self._release_generation_models(device)
+            self._vae_decoder = self._vae_decoder_loader()
+        return self._vae_decoder
     def _decode_video_latent(self, latent: Tensor, config: GenerationConfig, device: torch.device) -> Tensor:
         """Decode patchified video latent to pixel space."""
         # Unpatchify
@@ -633,7 +711,8 @@ class ValidationSampler:
         )
 
         # Decode - ensure bfloat16 to match decoder weights
-        self._vae_decoder.to(device)
+        vae_decoder = self._ensure_vae_decoder(device)
+        vae_decoder.to(device)
         unpatchified = unpatchified.to(dtype=torch.bfloat16)
         tiled_config = config.tiled_decoding
 
@@ -650,7 +729,7 @@ class ValidationSampler:
                 ),
             )
             chunks = []
-            for video_chunk in self._vae_decoder.tiled_decode(
+            for video_chunk in vae_decoder.tiled_decode(
                 unpatchified,
                 tiling_config=tiling_config,
             ):
@@ -658,10 +737,10 @@ class ValidationSampler:
             decoded_video = torch.cat(chunks, dim=2)
         else:
             # Standard full decoding
-            decoded_video = self._vae_decoder(unpatchified)
+            decoded_video = vae_decoder(unpatchified)
 
         decoded_video = ((decoded_video + 1.0) / 2.0).clamp(0.0, 1.0)
-        self._vae_decoder.to("cpu")
+        vae_decoder.to("cpu")
 
         return decoded_video[0].float().cpu()
 
@@ -671,10 +750,14 @@ class ValidationSampler:
             raise ValueError(f"height and width must be divisible by 32, got {config.height}x{config.width}")
         if config.num_frames % 8 != 1:
             raise ValueError(f"num_frames must satisfy num_frames % 8 == 1, got {config.num_frames}")
+        if self._vae_decoder is None and self._vae_decoder_loader is None:
+            raise ValueError("Video generation requires vae_decoder or vae_decoder_loader")
         if config.generate_audio and (self._audio_decoder is None or self._vocoder is None):
             raise ValueError("Audio generation requires audio_decoder and vocoder")
-        if config.condition_image is not None and self._vae_encoder is None:
-            raise ValueError("Image conditioning requires vae_encoder")
+        if config.condition_image is not None and config.condition_image_latent is None and self._vae_encoder is None:
+            raise ValueError("Image conditioning requires vae_encoder or a pre-encoded latent")
+        if config.last_frame_image is not None and config.last_frame_image_latent is None and self._vae_encoder is None:
+            raise ValueError("Last frame conditioning requires vae_encoder or a pre-encoded latent")
         if config.reference_video is not None and self._vae_encoder is None:
             raise ValueError("Reference video conditioning requires vae_encoder")
 
@@ -717,8 +800,12 @@ class ValidationSampler:
             neg_out = self._embeddings_processor.process_hidden_states(neg_hs, neg_mask)
             v_ctx_neg, a_ctx_neg = neg_out.video_encoding, neg_out.audio_encoding
 
-        # Move the base Gemma model to CPU
-        self._text_encoder.model.to("cpu")
+        # Move the base Gemma model to CPU to free GPU memory.
+        # 8-bit bitsandbytes models are pinned to fixed devices and do not support .to(),
+        # so skip the offload for quantized models.
+        gemma_model = self._text_encoder.model
+        if not getattr(gemma_model, "is_quantized", False):
+            gemma_model.to("cpu")
 
         return v_ctx_pos, a_ctx_pos, v_ctx_neg, a_ctx_neg
 
@@ -733,7 +820,8 @@ class ValidationSampler:
         Returns:
             Decoded video tensor [C, F, H, W] in [0, 1] range
         """
-        self._vae_decoder.to(device)
+        vae_decoder = self._ensure_vae_decoder(device)
+        vae_decoder.to(device)
         # Ensure latent is bfloat16 to match decoder weights
         latent = video_state.latent.to(dtype=torch.bfloat16)
 
@@ -750,7 +838,7 @@ class ValidationSampler:
                 ),
             )
             chunks = []
-            for video_chunk in self._vae_decoder.tiled_decode(
+            for video_chunk in vae_decoder.tiled_decode(
                 latent,
                 tiling_config=tiling_config,
             ):
@@ -758,10 +846,10 @@ class ValidationSampler:
             decoded_video = torch.cat(chunks, dim=2)
         else:
             # Standard full decoding
-            decoded_video = self._vae_decoder(latent)
+            decoded_video = vae_decoder(latent)
 
         decoded_video = ((decoded_video + 1.0) / 2.0).clamp(0.0, 1.0)
-        self._vae_decoder.to("cpu")
+        vae_decoder.to("cpu")
         return decoded_video[0].float().cpu()
 
     def _decode_audio(self, audio_state: LatentState, device: torch.device) -> Tensor:
@@ -871,3 +959,4 @@ class ValidationSampler:
         self._vae_encoder.to("cpu")
 
         return encoded
+

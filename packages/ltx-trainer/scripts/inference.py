@@ -32,11 +32,20 @@ from pathlib import Path
 
 import torch
 import torchaudio
+from einops import rearrange
 from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
 from safetensors.torch import load_file
 from torchvision import transforms
 
-from ltx_trainer.model_loader import load_model
+from ltx_trainer.model_loader import (
+    load_audio_vae_decoder,
+    load_embeddings_processor,
+    load_text_encoder,
+    load_transformer,
+    load_video_vae_decoder,
+    load_video_vae_encoder,
+    load_vocoder,
+)
 from ltx_trainer.progress import StandaloneSamplingProgress
 from ltx_trainer.utils import open_image_as_srgb
 from ltx_trainer.validation_sampler import GenerationConfig, ValidationSampler
@@ -48,6 +57,52 @@ def load_image(image_path: str) -> torch.Tensor:
     image = open_image_as_srgb(image_path)
     transform = transforms.ToTensor()
     return transform(image)
+
+
+def preprocess_conditioning_image(image: torch.Tensor, target_height: int, target_width: int) -> torch.Tensor:
+    """Resize an image to cover the target size, then center-crop and add a frame axis."""
+    current_height, current_width = image.shape[1:]
+
+    if current_height != target_height or current_width != target_width:
+        aspect_ratio = current_width / current_height
+        target_aspect_ratio = target_width / target_height
+
+        if aspect_ratio > target_aspect_ratio:
+            resize_height = target_height
+            resize_width = int(target_height * aspect_ratio)
+        else:
+            resize_height = int(target_width / aspect_ratio)
+            resize_width = target_width
+
+        image = rearrange(image, "c h w -> 1 c h w")
+        image = torch.nn.functional.interpolate(
+            image, size=(resize_height, resize_width), mode="bilinear", align_corners=False
+        )
+        h_start = (resize_height - target_height) // 2
+        w_start = (resize_width - target_width) // 2
+        image = image[:, :, h_start : h_start + target_height, w_start : w_start + target_width]
+    else:
+        image = rearrange(image, "c h w -> 1 c h w")
+
+    return rearrange(image, "b c h w -> b c 1 h w")
+
+
+def encode_conditioning_image(
+    image: torch.Tensor,
+    vae_encoder: torch.nn.Module,
+    target_height: int,
+    target_width: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Encode a conditioning image once so inference can skip loading the VAE encoder later."""
+    image = preprocess_conditioning_image(image, target_height, target_width)
+    image = (image * 2.0 - 1.0).to(device=device, dtype=torch.float32)
+
+    vae_encoder.to(device)
+    with torch.autocast(device_type=str(device).split(":")[0], dtype=torch.bfloat16):
+        encoded = vae_encoder(image)
+
+    return encoded.to("cpu")
 
 
 def extract_lora_target_modules(state_dict: dict[str, torch.Tensor]) -> list[str]:
@@ -230,12 +285,23 @@ def main() -> None:  # noqa: PLR0912, PLR0915
         help="Random seed for reproducibility",
     )
 
+    parser.add_argument(
+        "--text-encoder-8bit",
+        action="store_true",
+        help="Load the Gemma text encoder in 8-bit precision to reduce memory usage",
+    )
     # Conditioning arguments
     parser.add_argument(
         "--condition-image",
         type=str,
         default=None,
-        help="Path to conditioning image for image-to-video generation",
+        help="Path to first frame conditioning image for image-to-video generation",
+    )
+    parser.add_argument(
+        "--last-frame-image",
+        type=str,
+        default=None,
+        help="Path to last frame conditioning image for keyframe interpolation (first-and-last-frame mode)",
     )
     parser.add_argument(
         "--reference-video",
@@ -291,31 +357,77 @@ def main() -> None:  # noqa: PLR0912, PLR0915
     print("LTX Video/Audio Generation")
     print("=" * 80)
 
-    # Determine if we need VAE encoder (for image or video conditioning)
-    need_vae_encoder = args.condition_image is not None or args.reference_video is not None
-
-    components = load_model(
-        checkpoint_path=args.checkpoint,
-        device="cpu",  # Load to CPU first, sampler will move to device as needed
-        dtype=torch.bfloat16,
-        with_video_vae_encoder=need_vae_encoder,
-        with_video_vae_decoder=True,
-        with_audio_vae_decoder=generate_audio,
-        with_vocoder=generate_audio,
-        with_text_encoder=True,
-        text_encoder_path=args.text_encoder_path,
-    )
-
-    # Apply LoRA weights if provided
-    transformer = components.transformer
-    if args.lora_path is not None:
-        transformer = load_lora_weights(transformer, args.lora_path)
-
-    # Load conditioning image if provided
+    # Load conditioning images early so we can optionally pre-encode them and skip keeping the VAE encoder resident.
     condition_image = None
     if args.condition_image:
         print(f"Loading conditioning image from {args.condition_image}...")
         condition_image = load_image(args.condition_image)
+
+    last_frame_image = None
+    if args.last_frame_image:
+        print(f"Loading last frame conditioning image from {args.last_frame_image}...")
+        last_frame_image = load_image(args.last_frame_image)
+
+    condition_image_latent = None
+    last_frame_image_latent = None
+    if condition_image is not None or last_frame_image is not None:
+        preencode_device = torch.device(args.device) if args.device.startswith("cuda") and torch.cuda.is_available() else torch.device("cpu")
+        print(f"Pre-encoding conditioning image latents on {preencode_device}...")
+        vae_encoder = load_video_vae_encoder(args.checkpoint, preencode_device, torch.bfloat16)
+        try:
+            if condition_image is not None:
+                condition_image_latent = encode_conditioning_image(
+                    condition_image, vae_encoder, args.height, args.width, preencode_device
+                )
+            if last_frame_image is not None:
+                last_frame_image_latent = encode_conditioning_image(
+                    last_frame_image, vae_encoder, args.height, args.width, preencode_device
+                )
+        finally:
+            vae_encoder.to("cpu")
+            del vae_encoder
+            if preencode_device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    # We only need to keep the VAE encoder loaded for reference-video conditioning.
+    need_vae_encoder = args.reference_video is not None
+
+    # Load the embeddings processor first, while memory is free, before the large
+    # transformer and text encoder are resident.  On Windows this avoids hitting the
+    # pagefile limit (OSError 1455) that occurs when re-opening the checkpoint file
+    # after 40+ GB of model weights are already in RAM.
+    print("Loading embeddings processor...")
+    embeddings_processor = load_embeddings_processor(args.checkpoint, "cpu", torch.bfloat16)
+
+    print("Loading transformer...")
+    transformer = load_transformer(args.checkpoint, "cpu", torch.bfloat16)
+    if args.lora_path is not None:
+        transformer = load_lora_weights(transformer, args.lora_path)
+
+    video_vae_encoder = None
+    if need_vae_encoder:
+        print("Loading video VAE encoder for reference conditioning...")
+        video_vae_encoder = load_video_vae_encoder(args.checkpoint, "cpu", torch.bfloat16)
+
+    print("Loading Gemma text encoder...")
+    text_encoder = load_text_encoder(
+        args.text_encoder_path,
+        "cpu",
+        torch.bfloat16,
+        load_in_8bit=args.text_encoder_8bit,
+    )
+
+    audio_decoder = None
+    vocoder = None
+    if generate_audio:
+        print("Loading audio VAE decoder...")
+        audio_decoder = load_audio_vae_decoder(args.checkpoint, "cpu", torch.bfloat16)
+        print("Loading vocoder...")
+        vocoder = load_vocoder(args.checkpoint, "cpu", torch.bfloat16)
+
+    def load_video_decoder_lazy() -> torch.nn.Module:
+        print("Loading video VAE decoder...")
+        return load_video_vae_decoder(args.checkpoint, "cpu", torch.bfloat16)
 
     # Load reference video if provided
     reference_video = None
@@ -325,12 +437,20 @@ def main() -> None:  # noqa: PLR0912, PLR0915
         print(f"  Loaded {reference_video.shape[0]} frames @ {ref_fps:.1f} fps")
 
     # Determine generation mode
-    if args.reference_video is not None and args.condition_image is not None:
-        mode = "Video-to-Video + Image Conditioning (V2V+I2V)"
+    if args.reference_video is not None and args.condition_image is not None and args.last_frame_image is not None:
+        mode = "Video-to-Video + First/Last Frame Conditioning"
+    elif args.reference_video is not None and args.condition_image is not None:
+        mode = "Video-to-Video + First Frame Conditioning"
+    elif args.reference_video is not None and args.last_frame_image is not None:
+        mode = "Video-to-Video + Last Frame Conditioning"
     elif args.reference_video is not None:
         mode = "Video-to-Video (V2V)"
+    elif args.condition_image is not None and args.last_frame_image is not None:
+        mode = "Keyframe Interpolation (first + last frame)"
     elif args.condition_image is not None:
         mode = "Image-to-Video (I2V)"
+    elif args.last_frame_image is not None:
+        mode = "Last-Frame-to-Video (LF2V)"
     else:
         mode = "Text-to-Video (T2V)"
 
@@ -353,8 +473,12 @@ def main() -> None:  # noqa: PLR0912, PLR0915
     print(f"Seed: {args.seed}")
     if args.lora_path:
         print(f"LoRA: {args.lora_path}")
+    if args.text_encoder_8bit:
+        print("Text encoder: 8-bit")
     if condition_image is not None:
-        print(f"Conditioning: Image ({args.condition_image})")
+        print(f"First frame: {args.condition_image}")
+    if last_frame_image is not None:
+        print(f"Last frame:  {args.last_frame_image}")
     if reference_video is not None:
         print(f"Reference: Video ({args.reference_video})")
         if args.include_reference_in_output:
@@ -377,7 +501,10 @@ def main() -> None:  # noqa: PLR0912, PLR0915
         num_inference_steps=args.num_inference_steps,
         guidance_scale=args.guidance_scale,
         seed=args.seed,
-        condition_image=condition_image,
+        condition_image=None if condition_image_latent is not None else condition_image,
+        condition_image_latent=condition_image_latent,
+        last_frame_image=None if last_frame_image_latent is not None else last_frame_image,
+        last_frame_image_latent=last_frame_image_latent,
         reference_video=reference_video,
         generate_audio=generate_audio,
         include_reference_in_output=args.include_reference_in_output,
@@ -391,12 +518,14 @@ def main() -> None:  # noqa: PLR0912, PLR0915
         # Create sampler with progress context
         sampler = ValidationSampler(
             transformer=transformer,
-            vae_decoder=components.video_vae_decoder,
-            vae_encoder=components.video_vae_encoder,
-            text_encoder=components.text_encoder,
-            audio_decoder=components.audio_vae_decoder if generate_audio else None,
-            vocoder=components.vocoder if generate_audio else None,
+            vae_decoder=None,
+            vae_encoder=video_vae_encoder,
+            text_encoder=text_encoder,
+            audio_decoder=audio_decoder if generate_audio else None,
+            vocoder=vocoder if generate_audio else None,
             sampling_context=progress,
+            embeddings_processor=embeddings_processor,
+            vae_decoder_loader=load_video_decoder_lazy,
         )
         video, audio = sampler.generate(
             config=gen_config,
@@ -409,8 +538,8 @@ def main() -> None:  # noqa: PLR0912, PLR0915
 
     # Get audio sample rate from vocoder if audio was generated
     audio_sample_rate = None
-    if audio is not None and components.vocoder is not None:
-        audio_sample_rate = components.vocoder.output_sampling_rate
+    if audio is not None and vocoder is not None:
+        audio_sample_rate = vocoder.output_sampling_rate
 
     save_video(
         video_tensor=video,
@@ -441,3 +570,4 @@ def main() -> None:  # noqa: PLR0912, PLR0915
 
 if __name__ == "__main__":
     main()
+
